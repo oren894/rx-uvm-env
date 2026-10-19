@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
 Parallel UVM Regression Runner
-- Uses qsub (fire-and-forget) + qstat job-ID tracking, exactly like rxscript.py
+- --mode local (default): runs xrun directly on this machine (works on the cloud login node)
+- --mode grid: submits with qsub (PBS Pro or SGE) + qstat job-ID tracking
+- Per-run log: runspace/run_N.log (written live, tail -f it)
 - All jobs run from RUNSPACE_DIR so relative paths in list.f (../sv, ../rtl) resolve correctly
 - Each job uses -xmlibdirname ./xcelium_run_N for isolated work dirs (no lock contention)
 - SUCCESS = 'S U C C E S S' in last 200 lines of log; anything else = FAILED
@@ -21,15 +23,17 @@ import random
 # CONFIGURATION
 # ===========================================================
 NUM_RUNS     = 10        # Total regression runs
-MAX_PARALLEL = 20          # Max simultaneous grid jobs (= licenses)
+MAX_PARALLEL = 20          # Max simultaneous grid jobs (= licenses); local mode defaults to 1
 DELAY_TIME   = 10          # Seconds between qstat poll cycles
+SUBMIT_DELAY = 10          # PBS/cloud: seconds between qsub calls (autoscaler hits AWS rate limits otherwise)
 
-LOGDIR      = "logs"
+LOGDIR      = "logs"          # main.log, summary.log, job scripts
+RUNLOG_DIR  = "."             # per-run logs run_N.log (relative to runspace/)
 MAIN_LOG    = f"{LOGDIR}/main.log"
 SUMMARY_LOG = f"{LOGDIR}/summary.log"
 
 # Absolute path to list.f – derived from this script's location so it always resolves correctly
-FILELIST = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../list.f"))
+FILELIST = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../list_full.f"))
 
 # Flags in the exact same order as run_regression.sh:
 #   xrun -uvm -f <list> +define+UVM_PACKER_MAX_BYTES=10000 -coverage all -covoverwrite
@@ -62,6 +66,8 @@ success_count = 0
 failed_count  = 0
 error_count   = 0
 
+local_procs = {}   # job_id -> Popen (local mode)
+
 start_time = time.time()
 args = None  # filled in __main__
 
@@ -72,7 +78,7 @@ args = None  # filled in __main__
 def run_cmd(cmd):
     """Run a shell command and return combined stdout+stderr."""
     result = subprocess.run(cmd, shell=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
     return result.stdout
 
 
@@ -110,7 +116,13 @@ def write_summary(label="CURRENT RUN SUMMARY"):
 
 
 def kill_all_jobs():
-    if not submitted_job_ids:
+    for proc in local_procs.values():
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+    if not submitted_job_ids or LOCAL:
         return
     print("[WARNING] Killing all submitted grid jobs ...")
     for jid in submitted_job_ids:
@@ -141,8 +153,18 @@ signal.signal(signal.SIGTERM, handle_exit)
 # ===========================================================
 # JOB SUBMISSION  –  qsub + qstat (same pattern as rxscript.py)
 # ===========================================================
+# Scheduler flavour: SGE (has qconf) or PBS Pro (e.g. /opt/pbs/bin/qsub)
+USE_PBS = shutil.which("qconf") is None
+LOCAL   = True   # set from --mode in __main__
+
+
 def job_finished(job_id):
-    """Return True when qstat no longer knows this job ID."""
+    """Return True when the job is done (local process exited / qstat no longer knows it)."""
+    if LOCAL:
+        return local_procs[job_id].poll() is not None
+    if USE_PBS:
+        out = run_cmd(f"qstat -f {job_id} 2>&1")
+        return "Unknown Job Id" in out or "job_state = F" in out
     out = run_cmd(f"qstat -j {job_id} 2>&1")
     return "Following jobs do not exist" in out
 
@@ -154,7 +176,7 @@ def launch_job(run_id, seed):
     All jobs cd to RUNSPACE_DIR so relative paths in list.f resolve correctly.
     Each run uses its own -xmlibdirname to avoid shared xcelium.d lock contention.
     """
-    log_file    = os.path.join(os.path.abspath(LOGDIR), f"run_{run_id}.log")
+    log_file    = os.path.join(os.path.abspath(RUNLOG_DIR), f"run_{run_id}.log")
     script_path = os.path.join(os.path.abspath(LOGDIR), f".job_{run_id}.sh")
 
     raw_filelist = args.filelist if (args and args.filelist) else FILELIST
@@ -178,28 +200,58 @@ def launch_job(run_id, seed):
     # Self-contained shell script for qsub
     with open(script_path, "w") as sf:
         sf.write("#!/bin/bash\n")
+        if USE_PBS and not LOCAL:
+            # PBS only copies -o output back when the job ends; write the log live instead
+            sf.write(f"exec > {log_file} 2>&1\n")
         sf.write(f"cd {RUNSPACE_DIR}\n")  # relative paths in list.f resolve from here
         sf.write(f"{xrun_cmd}\n")
     os.chmod(script_path, 0o755)
 
+    if LOCAL:
+        logf = open(log_file, "w")
+        proc = subprocess.Popen(["bash", script_path], stdout=logf, stderr=subprocess.STDOUT,
+                                cwd=RUNSPACE_DIR, preexec_fn=os.setsid)
+        logf.close()
+        job_id = f"pid{proc.pid}"
+        local_procs[job_id] = proc
+        submitted_job_ids.append(job_id)
+        job = {"run_id": run_id, "seed": seed, "job_id": job_id, "log_file": log_file}
+        active_jobs.append(job)
+        print(f"  [STARTED] run={run_id:>3}  seed={seed}  log={log_file}")
+        return job
+
     # Submit – output captured to log_file via -o/-e/-j y
-    qsub_cmd = (
-        f"qsub "
-        f"-pe mpi 1 "
-        f"-l mem_free=5G "
-        f"-V -cwd "
-        f"-N xrun "
-        f"-q all.q "
-        f"-o {log_file} "
-        f"-e {log_file} "
-        f"-j y "
-        f"{script_path}"
-    )
+    if USE_PBS:
+        qsub_cmd = (
+            f"qsub "
+            f"-l select=1:ncpus=1:mem=5gb "
+            f"-V "
+            f"-N xrun "
+            f"-o /dev/null "
+            f"-j oe "
+            f"{os.path.abspath(script_path)}"
+        )
+    else:
+        qsub_cmd = (
+            f"qsub "
+            f"-pe mpi 1 "
+            f"-l mem_free=5G "
+            f"-V -cwd "
+            f"-N xrun "
+            f"-q all.q "
+            f"-o {log_file} "
+            f"-e {log_file} "
+            f"-j y "
+            f"{script_path}"
+        )
 
     output = run_cmd(qsub_cmd)   # returns immediately
 
     # Parse "Your job XXXXX"  (same as rxscript.py)
-    match = re.search(r"Your job\s+(\d+)", output)
+    if USE_PBS:
+        match = re.match(r"\s*(\d+(?:\[\])?\.\S+)", output)   # PBS prints e.g. 12345.host
+    else:
+        match = re.search(r"Your job\s+(\d+)", output)
     if not match:
         log_and_print(
             f"  [ERROR] run={run_id}: could not parse job ID from qsub output:\n"
@@ -218,6 +270,8 @@ def launch_job(run_id, seed):
     }
     active_jobs.append(job)
     print(f"  [SUBMITTED] run={run_id:>3}  seed={seed}  job={job_id}")
+    if USE_PBS:
+        time.sleep(SUBMIT_DELAY)
     return job
 
 
@@ -291,7 +345,7 @@ def main():
         _clean_dir_contents(target_dir)
 
     # Clean stale per-run artefacts from runspace root
-    RUNSPACE_STALE_PREFIXES = ("xcelium_run_",)
+    RUNSPACE_STALE_PREFIXES = ("xcelium_run_", "run_")
     RUNSPACE_STALE_NAMES    = ("xrun.log", "xrun.history", "xcelium.d",
                                "simvision.e", "simvision.o")
     for entry in os.listdir(RUNSPACE_DIR):
@@ -319,7 +373,8 @@ def main():
 
 
     log_and_print("=" * 60)
-    log_and_print(f"Parallel UVM Regression  –  {NUM_RUNS} runs  –  {MAX_PARALLEL} parallel  (qsub)")
+    log_and_print(f"Parallel UVM Regression  –  {NUM_RUNS} runs  –  {MAX_PARALLEL} parallel  ({'local' if LOCAL else 'qsub'})")
+    log_and_print(f"Filelist: {os.path.abspath(args.filelist) if (args and args.filelist) else FILELIST}")
     log_and_print("=" * 60)
 
     # ── Assign random seeds ─────────────────────────────────
@@ -335,7 +390,7 @@ def main():
         launch_job(next_run_id, run_seeds[next_run_id])
         next_run_id += 1
 
-    log_and_print(f"\nMonitoring {len(active_jobs)} active jobs via qstat ...\n")
+    log_and_print(f"\nMonitoring {len(active_jobs)} active jobs ...\n")
 
     # ── Sliding-window poll loop ────────────────────────────
     while active_jobs:
@@ -430,7 +485,8 @@ def main():
         f"  ERRORS  : {error_count}\n"
         f"  Time    : {time_str}\n"
         f"{'='*50}\n"
-        f"Logs in  : {LOGDIR}/\n"
+        f"Run logs : {RUNSPACE_DIR}/run_N.log\n"
+        f"Summary  : {RUNSPACE_DIR}/{LOGDIR}/summary.log\n"
         f"Coverage : {COV_WORK_DIR}/{MERGE_OUT_NAME}/   (imc -gui)\n"
         f"{'='*50}\n"
     )
@@ -452,12 +508,15 @@ if __name__ == "__main__":
                         help=f"Override filelist (default: {FILELIST})")
     parser.add_argument("--runs", "-n", type=int, default=NUM_RUNS,
                         help=f"Total number of runs (default: {NUM_RUNS})")
-    parser.add_argument("--parallel", "-p", type=int, default=MAX_PARALLEL,
-                        help=f"Max parallel jobs (default: {MAX_PARALLEL})")
+    parser.add_argument("--parallel", "-p", type=int, default=None,
+                        help=f"Max parallel jobs (default: 1 local, {MAX_PARALLEL} grid)")
+    parser.add_argument("--mode", "-m", choices=("local", "grid"), default="local",
+                        help="local = run xrun on this machine (default); grid = qsub")
     args = parser.parse_args()
 
+    LOCAL        = (args.mode == "local")
     NUM_RUNS     = args.runs
-    MAX_PARALLEL = args.parallel
+    MAX_PARALLEL = args.parallel or (1 if LOCAL else MAX_PARALLEL)
 
     try:
         main()

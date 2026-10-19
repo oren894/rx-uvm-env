@@ -357,7 +357,7 @@ simvision mysignals.svcf
 
 ## Running Regression
 
-The regression runner submits parallel jobs to a grid (SGE/OGS via `qsub`) and aggregates results.
+The regression runner runs `xrun` with random seeds and aggregates results. By default it runs on the current machine, one run at a time (works on the cloud login node). `--mode grid` submits to a scheduler instead (PBS Pro or SGE/OGS via `qsub`, auto-detected).
 
 ```bash
 cd runspace
@@ -368,9 +368,10 @@ python3 ../scripts/run_regression.py
 
 | Flag | Description | Default |
 |---|---|---|
-| `-n, --runs N` | Number of total runs | `1` |
-| `-p, --parallel N` | Max simultaneous grid jobs | `20` |
-| `-f, --filelist PATH` | Override `list_exercise_A_B.f` path | hardcoded |
+| `-n, --runs N` | Number of total runs | `10` |
+| `-p, --parallel N` | Max simultaneous runs | `1` local, `20` grid |
+| `-m, --mode local\|grid` | Run locally or via `qsub` | `local` |
+| `-f, --filelist PATH` | File list passed to `xrun -f`. Relative paths resolve from `runspace/` | `../list_full.f` |
 | `-x, --xrun-flags FLAGS` | Extra flags passed to every xrun invocation | `""` |
 
 **Examples:**
@@ -380,14 +381,24 @@ python3 ../scripts/run_regression.py -n 50 -p 10
 
 # Run with debug define
 python3 ../scripts/run_regression.py -n 10 -x "+define+DEBUG"
+
+# Run on a different file list (e.g. the full reference environment)
+python3 ../scripts/run_regression.py -f ../list_full.f
+
+# Combine flags
+python3 ../scripts/run_regression.py -f ../list_exercise_C.f -n 20 -p 5
 ```
+
+Without `-f`, the runner uses `UVM_Training/list_full.f`. The file list in use is printed in the banner at startup.
+
+**Requirements:** run from `runspace/` with Cadence Xcelium on the `PATH`. Python 3.6+ is sufficient. The scheduler is detected automatically (SGE if `qconf` exists, otherwise PBS Pro).
 
 ### Regression Output
 
-After completion, results are in `runspace/logs/`:
+After completion, results are in `runspace/logs/` (per-run logs are in `runspace/`):
 - `summary.log` — pass/fail counts per seed
 - `main.log` — full aggregated log
-- `run_N.log` — individual run log
+- `runspace/run_N.log` — individual run log (written live; `tail -f run_N.log`)
 
 **Coverage merge** (after regression):
 ```bash
