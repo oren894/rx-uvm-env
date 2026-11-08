@@ -144,7 +144,7 @@ module case2_priority_grant_tb;
     task automatic drive_cycle(logic [3:0] req_in);
         int              exp_idx;
         logic [3:0]      exp_grant;
-
+        @(negedge clk);
         req_rr = req_in;
         #1;
 
